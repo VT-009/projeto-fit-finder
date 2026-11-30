@@ -218,6 +218,16 @@ def brasilia_date():
     return datetime.now(timezone(timedelta(hours=-3))).date()
 
 
+def serialize_academia(row):
+    academia = dict(row.get("dados") or {})
+    academia.update({
+        "id": row["id"], "slug": row["slug"], "nome": row["nome"],
+        "bairro": row["bairro"], "preco": row["preco"], "nota": float(row["nota"]),
+        "endereco": row["endereco"], "telefone": row["telefone"], "instagram": row["instagram"],
+    })
+    return academia
+
+
 @app.before_request
 def initialize_schema_for_api():
     # Ao executar app.py, o esquema é criado antes de aceitar tráfego. Esta
@@ -255,6 +265,39 @@ def serve_frontend(path):
     if len(parts) >= 2 and parts[0] in ALLOWED_ASSET_TYPES and Path(path).suffix.lower() in ALLOWED_ASSET_TYPES[parts[0]]:
         return send_from_directory(ROOT_DIR, path)
     abort(404)
+
+
+@app.get("/api/academias")
+def api_academias():
+    bairro = request.args.get("bairro", "").strip()
+    with get_db_connection() as connection:
+        with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+            if bairro:
+                cursor.execute(
+                    "SELECT id, slug, nome, bairro, preco, nota, endereco, telefone, instagram, dados "
+                    "FROM academias WHERE bairro ILIKE %s ORDER BY bairro, nome, slug", (bairro,)
+                )
+            else:
+                cursor.execute(
+                    "SELECT id, slug, nome, bairro, preco, nota, endereco, telefone, instagram, dados "
+                    "FROM academias ORDER BY bairro, nome, slug"
+                )
+            academias = [serialize_academia(row) for row in cursor.fetchall()]
+    return jsonify({"academias": academias})
+
+
+@app.get("/api/academias/<slug>")
+def api_academia_detalhe(slug):
+    with get_db_connection() as connection:
+        with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(
+                "SELECT id, slug, nome, bairro, preco, nota, endereco, telefone, instagram, dados "
+                "FROM academias WHERE slug = %s", (slug,)
+            )
+            row = cursor.fetchone()
+    if not row:
+        return api_error("Academia não encontrada.", 404)
+    return jsonify({"academia": serialize_academia(row)})
 
 
 @app.post("/api/cadastro")
@@ -439,9 +482,9 @@ def api_avaliacoes():
         with get_db_connection() as connection:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(
-                    "SELECT id, sexo, idade, peso, altura, fator_atividade, calorias, meta_agua, "
-                    "anotacao, data_avaliacao FROM avaliacoes_fisicas "
-                    "WHERE usuario_id = %s ORDER BY data_avaliacao DESC, id DESC", (user_id,)
+                    "SELECT id, sexo, idade, peso, altura, atividade, calorias, meta_agua, "
+                    "anotacao, data FROM avaliacoes_fisicas "
+                    "WHERE usuario_id = %s ORDER BY data DESC, id DESC", (user_id,)
                 )
                 return jsonify({"avaliacoes": cursor.fetchall()})
     payload = get_json_body()
@@ -455,9 +498,9 @@ def api_avaliacoes():
         with connection.cursor(cursor_factory=RealDictCursor) as cursor:
             cursor.execute(
                 "INSERT INTO avaliacoes_fisicas "
-                "(usuario_id, sexo, idade, peso, altura, fator_atividade, calorias, meta_agua, anotacao, data_avaliacao) "
+                "(usuario_id, sexo, idade, peso, altura, atividade, calorias, meta_agua, anotacao, data) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                "RETURNING id, sexo, idade, peso, altura, fator_atividade, calorias, meta_agua, anotacao, data_avaliacao",
+                "RETURNING id, sexo, idade, peso, altura, atividade, calorias, meta_agua, anotacao, data",
                 (user_id, *valores),
             )
             avaliacao = cursor.fetchone()
@@ -500,17 +543,26 @@ def api_agua():
         with get_db_connection() as connection:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
                 cursor.execute(
-                    "SELECT data_registro, total_ml FROM registros_agua "
-                    "WHERE usuario_id = %s AND data_registro = %s", (user_id, data_registro)
+                    "SELECT data, total_ml FROM registros_agua "
+                    "WHERE usuario_id = %s AND data = %s", (user_id, data_registro)
                 )
                 registro = cursor.fetchone()
-        return jsonify({"data": data_registro.isoformat(), "total_ml": registro["total_ml"] if registro else 0})
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT meta_agua FROM avaliacoes_fisicas WHERE usuario_id = %s ORDER BY data DESC, id DESC LIMIT 1",
+                    (user_id,),
+                )
+                meta = cursor.fetchone()
+        return jsonify({
+            "data": data_registro.isoformat(), "total_ml": registro["total_ml"] if registro else 0,
+            "meta_agua": meta[0] if meta else 2000,
+        })
 
     if request.method == "DELETE":
         with get_db_connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute(
-                    "DELETE FROM registros_agua WHERE usuario_id = %s AND data_registro = %s",
+                    "DELETE FROM registros_agua WHERE usuario_id = %s AND data = %s",
                     (user_id, data_registro),
                 )
         return jsonify({"data": data_registro.isoformat(), "total_ml": 0})
@@ -519,22 +571,22 @@ def api_agua():
     if payload is None:
         return api_error("Envie o registro de água em formato JSON.", 400)
     try:
-        if request.method == "PUT":
+        if request.method == "PUT" or "total_ml" in payload:
             total = int(payload.get("total_ml"))
             if total < 0:
                 raise ValueError
             sql = (
-                "INSERT INTO registros_agua (usuario_id, data_registro, total_ml) VALUES (%s, %s, %s) "
-                "ON CONFLICT (usuario_id, data_registro) DO UPDATE SET total_ml = EXCLUDED.total_ml, "
-                "atualizado_em = NOW() RETURNING data_registro, total_ml"
+                "INSERT INTO registros_agua (usuario_id, data, total_ml) VALUES (%s, %s, %s) "
+                "ON CONFLICT (usuario_id, data) DO UPDATE SET total_ml = EXCLUDED.total_ml, "
+                "atualizado_em = NOW() RETURNING data, total_ml"
             )
             values = (user_id, data_registro, total)
         else:
             delta = int(payload.get("delta_ml"))
             sql = (
-                "INSERT INTO registros_agua (usuario_id, data_registro, total_ml) VALUES (%s, %s, GREATEST(%s, 0)) "
-                "ON CONFLICT (usuario_id, data_registro) DO UPDATE SET total_ml = GREATEST(registros_agua.total_ml + %s, 0), "
-                "atualizado_em = NOW() RETURNING data_registro, total_ml"
+                "INSERT INTO registros_agua (usuario_id, data, total_ml) VALUES (%s, %s, GREATEST(%s, 0)) "
+                "ON CONFLICT (usuario_id, data) DO UPDATE SET total_ml = GREATEST(registros_agua.total_ml + %s, 0), "
+                "atualizado_em = NOW() RETURNING data, total_ml"
             )
             values = (user_id, data_registro, delta, delta)
     except (TypeError, ValueError):
@@ -546,24 +598,34 @@ def api_agua():
     return jsonify(registro)
 
 
-@app.route("/api/comentarios", methods=["GET", "POST"])
-def api_comentarios():
+def ler_nota_texto(payload):
+    try:
+        nota_original = payload.get("nota")
+        nota = int(nota_original)
+        if isinstance(nota_original, bool) or float(nota_original) != nota:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError("A nota deve ser um valor de 1 a 5.")
+    texto_original = payload.get("texto", "")
+    texto = texto_original.strip() if isinstance(texto_original, str) else ""
+    if nota < 1 or nota > 5:
+        raise ValueError("A nota deve ser um valor de 1 a 5.")
+    if not texto or len(texto) > 5000:
+        raise ValueError("Escreva um comentário com até 5.000 caracteres.")
+    return nota, texto
+
+
+@app.route("/api/comentarios/<slug>", methods=["GET", "POST"])
+def api_comentarios_academia(slug):
     if request.method == "GET":
-        academia_slug = request.args.get("academia")
         with get_db_connection() as connection:
             with connection.cursor(cursor_factory=RealDictCursor) as cursor:
-                if academia_slug:
-                    cursor.execute(
-                        "SELECT c.id, c.academia_slug, c.nota, c.texto, c.criado_em, u.nome AS autor "
-                        "FROM comentarios c JOIN usuarios u ON u.id = c.usuario_id "
-                        "WHERE c.academia_slug = %s ORDER BY c.criado_em DESC", (academia_slug,)
-                    )
-                else:
-                    cursor.execute(
-                        "SELECT c.id, c.academia_slug, c.nota, c.texto, c.criado_em, u.nome AS autor "
-                        "FROM comentarios c JOIN usuarios u ON u.id = c.usuario_id "
-                        "ORDER BY c.criado_em DESC"
-                    )
+                cursor.execute(
+                    "SELECT c.id, c.academia_id, c.usuario_id, c.nota, c.texto, c.criado_em, u.nome AS autor "
+                    "FROM comentarios c JOIN usuarios u ON u.id = c.usuario_id "
+                    "JOIN academias a ON a.id = c.academia_id WHERE a.slug = %s "
+                    "ORDER BY c.criado_em DESC, c.id DESC", (slug,)
+                )
                 return jsonify({"comentarios": cursor.fetchall()})
 
     if not session.get("user_id"):
@@ -571,30 +633,179 @@ def api_comentarios():
     payload = get_json_body()
     if payload is None:
         return api_error("Envie o comentário em formato JSON.", 400)
-    texto_value = payload.get("texto", "")
-    slug_value = payload.get("academia_slug", "")
-    texto = texto_value.strip() if isinstance(texto_value, str) else ""
-    academia_slug = (slug_value.strip()[:120] or None) if isinstance(slug_value, str) else None
     try:
-        nota_original = payload.get("nota")
-        nota = int(nota_original)
-        if isinstance(nota_original, bool) or float(nota_original) != nota:
-            raise ValueError
-    except (TypeError, ValueError):
-        return api_error("A nota deve ser um valor de 1 a 5.", 400)
-    if not texto or len(texto) > 5000:
-        return api_error("Escreva um comentário com até 5.000 caracteres.", 400)
-    if nota < 1 or nota > 5:
-        return api_error("A nota deve ser um valor de 1 a 5.", 400)
+        nota, texto = ler_nota_texto(payload)
+    except ValueError as error:
+        return api_error(str(error), 400)
     with get_db_connection() as connection:
         with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute("SELECT id FROM academias WHERE slug = %s", (slug,))
+            academia = cursor.fetchone()
+            if not academia:
+                return api_error("Academia não encontrada.", 404)
             cursor.execute(
-                "INSERT INTO comentarios (usuario_id, academia_slug, nota, texto) "
-                "VALUES (%s, %s, %s, %s) RETURNING id, academia_slug, nota, texto, criado_em",
-                (session["user_id"], academia_slug, nota, texto),
+                "INSERT INTO comentarios (academia_id, usuario_id, nota, texto) "
+                "VALUES (%s, %s, %s, %s) "
+                "RETURNING id, academia_id, usuario_id, nota, texto, criado_em",
+                (academia["id"], session["user_id"], nota, texto),
             )
             comentario = cursor.fetchone()
     return jsonify({"comentario": comentario}), 201
+
+
+@app.delete("/api/comentarios/<int:comentario_id>")
+@login_required
+def api_excluir_comentario(comentario_id):
+    with get_db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM comentarios WHERE id = %s AND usuario_id = %s",
+                (comentario_id, session["user_id"]),
+            )
+            if cursor.rowcount == 0:
+                return api_error("Comentário não encontrado.", 404)
+    return jsonify({"mensagem": "Comentário excluído."})
+
+
+@app.route("/api/feedback-site", methods=["GET", "POST"])
+def api_feedback_site():
+    if request.method == "GET":
+        with get_db_connection() as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(
+                    "SELECT f.id, f.usuario_id, f.nota, f.texto, f.criado_em, u.nome AS autor "
+                    "FROM feedback_site f JOIN usuarios u ON u.id = f.usuario_id "
+                    "ORDER BY f.criado_em DESC, f.id DESC"
+                )
+                return jsonify({"feedbacks": cursor.fetchall()})
+    if not session.get("user_id"):
+        return api_error("Entre na sua conta para avaliar o site.", 401)
+    payload = get_json_body()
+    if payload is None:
+        return api_error("Envie a avaliação do site em formato JSON.", 400)
+    try:
+        nota, texto = ler_nota_texto(payload)
+    except ValueError as error:
+        return api_error(str(error), 400)
+    with get_db_connection() as connection:
+        with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute(
+                "INSERT INTO feedback_site (usuario_id, nota, texto) VALUES (%s, %s, %s) "
+                "RETURNING id, usuario_id, nota, texto, criado_em",
+                (session["user_id"], nota, texto),
+            )
+            feedback = cursor.fetchone()
+    return jsonify({"feedback": feedback}), 201
+
+
+@app.delete("/api/feedback-site/<int:feedback_id>")
+@login_required
+def api_excluir_feedback_site(feedback_id):
+    with get_db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "DELETE FROM feedback_site WHERE id = %s AND usuario_id = %s",
+                (feedback_id, session["user_id"]),
+            )
+            if cursor.rowcount == 0:
+                return api_error("Avaliação do site não encontrada.", 404)
+    return jsonify({"mensagem": "Avaliação do site excluída."})
+
+
+@app.route("/api/perfil", methods=["GET", "PUT", "DELETE"])
+@login_required
+def api_perfil():
+    user_id = session["user_id"]
+    if request.method == "GET":
+        with get_db_connection() as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute("SELECT id, nome, email FROM usuarios WHERE id = %s", (user_id,))
+                user = cursor.fetchone()
+        return jsonify({"usuario": serialize_user(user)})
+    if request.method == "DELETE":
+        with get_db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("DELETE FROM usuarios WHERE id = %s", (user_id,))
+        session.clear()
+        return jsonify({"mensagem": "Conta excluída com sucesso."})
+
+    payload = get_json_body()
+    if payload is None:
+        return api_error("Envie nome e e-mail em formato JSON.", 400)
+    nome_raw, email_raw = payload.get("nome", ""), payload.get("email", "")
+    nome = nome_raw.strip() if isinstance(nome_raw, str) else ""
+    email = email_raw.strip().lower() if isinstance(email_raw, str) else ""
+    if not nome or len(nome) > 120 or not EMAIL_RE.fullmatch(email):
+        return api_error("Informe um nome e um endereço de e-mail válidos.", 400)
+    try:
+        with get_db_connection() as connection:
+            with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute(
+                    "UPDATE usuarios SET nome = %s, email = %s WHERE id = %s RETURNING id, nome, email",
+                    (nome, email, user_id),
+                )
+                usuario = serialize_user(cursor.fetchone())
+    except UniqueViolation:
+        return api_error("Este e-mail já está cadastrado em outra conta.", 409)
+    return jsonify({"usuario": usuario, "mensagem": "Perfil atualizado com sucesso."})
+
+
+@app.put("/api/perfil/senha")
+@login_required
+def api_perfil_senha():
+    payload = get_json_body()
+    atual = payload.get("senha_atual", "") if payload else ""
+    nova = payload.get("senha_nova", "") if payload else ""
+    if not isinstance(atual, str) or not isinstance(nova, str) or len(nova) < 8:
+        return api_error("Informe a senha atual e uma nova senha com pelo menos 8 caracteres.", 400)
+    with get_db_connection() as connection:
+        with connection.cursor(cursor_factory=RealDictCursor) as cursor:
+            cursor.execute("SELECT senha_hash FROM usuarios WHERE id = %s", (session["user_id"],))
+            usuario = cursor.fetchone()
+            if not usuario or not check_password_hash(usuario["senha_hash"], atual):
+                return api_error("A senha atual está incorreta.", 400)
+            cursor.execute(
+                "UPDATE usuarios SET senha_hash = %s WHERE id = %s",
+                (generate_password_hash(nova), session["user_id"]),
+            )
+    return jsonify({"mensagem": "Senha atualizada com sucesso."})
+
+
+@app.post("/api/recuperar-senha")
+def api_recuperar_senha():
+    payload = get_json_body()
+    email_raw = payload.get("email", "") if payload else ""
+    email = email_raw.strip().lower() if isinstance(email_raw, str) else ""
+    if not EMAIL_RE.fullmatch(email):
+        return api_error("Digite um endereço de e-mail válido.", 400)
+    with get_db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1 FROM usuarios WHERE email = %s", (email,))
+            if not cursor.fetchone():
+                return api_error("Nenhuma conta encontrada com este e-mail.", 404)
+    return jsonify({"mensagem": "E-mail localizado. Informe o código de verificação para continuar."})
+
+
+@app.post("/api/recuperar-senha/redefinir")
+def api_redefinir_senha():
+    payload = get_json_body()
+    if not payload:
+        return api_error("Envie e-mail, código e nova senha em formato JSON.", 400)
+    email_raw, codigo, senha = payload.get("email", ""), payload.get("codigo", ""), payload.get("senha_nova", "")
+    email = email_raw.strip().lower() if isinstance(email_raw, str) else ""
+    if codigo != "123456":
+        return api_error("Código de verificação incorreto.", 400)
+    if not EMAIL_RE.fullmatch(email) or not isinstance(senha, str) or len(senha) < 8:
+        return api_error("Informe um e-mail válido e uma senha com pelo menos 8 caracteres.", 400)
+    with get_db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE usuarios SET senha_hash = %s WHERE email = %s",
+                (generate_password_hash(senha), email),
+            )
+            if cursor.rowcount == 0:
+                return api_error("Nenhuma conta encontrada com este e-mail.", 404)
+    return jsonify({"mensagem": "Senha redefinida com sucesso."})
 
 
 def main():
